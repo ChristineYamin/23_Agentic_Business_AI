@@ -4,6 +4,7 @@ import pandas as pd
 from pathlib import Path
 import requests
 import json
+import re
 
 st.set_page_config(
     page_title="Intelligent Retail AI",
@@ -200,8 +201,6 @@ def detect_required_tools(question):
     return required_tools
 
 
-import re
-
 
 def extract_item_id(question):
 
@@ -244,6 +243,110 @@ def recover_missing_evidence(
 
     return recovered_results
 
+# ==================================================
+# VERIFIED NUMERICAL BUSINESS REPORT
+# ==================================================
+
+def build_verified_report(question):
+
+    item_id = extract_item_id(question)
+
+    if item_id is None:
+        return None
+
+    inventory = inventory_lookup(item_id)
+    finance = business_risk_lookup(item_id)
+
+    if (
+        inventory.get("status") == "NOT_FOUND"
+        or finance.get("status") == "NOT_FOUND"
+    ):
+        return {
+            "status": "NOT_FOUND",
+            "item_id": item_id
+        }
+
+    recommended_qty = inventory["recommended_order_qty"]
+    funded_qty = finance["allocated_order_qty"]
+
+    if funded_qty == 0:
+        funding_status = "UNFUNDED"
+    elif funded_qty >= recommended_qty:
+        funding_status = "FULLY FUNDED"
+    else:
+        funding_status = "PARTIALLY FUNDED"
+
+    return {
+        "status": "VERIFIED",
+        "item_id": item_id,
+        "inventory_position": inventory["inventory_position"],
+        "reorder_point": inventory["reorder_point"],
+        "recommended_order_qty": recommended_qty,
+        "estimated_order_cost": finance["estimated_order_cost"],
+        "funded_qty": funded_qty,
+        "allocated_cost": finance["allocated_order_cost"],
+        "shortage_severity": finance["shortage_severity"],
+        "funding_status": funding_status,
+        "approval_status": inventory["approval_status"],
+        "decision_status": finance["decision_status"]
+    }
+
+
+
+# ==================================================
+# BASIC NUMERICAL CONSISTENCY CHECK
+# ==================================================
+
+def check_ai_numbers(answer, verified_report):
+
+    if not verified_report:
+        return []
+
+    if verified_report.get("status") != "VERIFIED":
+        return []
+
+    warnings = []
+
+    valid_quantities = {
+        float(verified_report["recommended_order_qty"]),
+        float(verified_report["funded_qty"]),
+        float(verified_report["inventory_position"]),
+        float(verified_report["reorder_point"])
+    }
+
+    valid_costs = {
+        round(float(verified_report["estimated_order_cost"]), 2),
+        round(float(verified_report["allocated_cost"]), 2)
+    }
+
+    quantity_matches = re.findall(
+        r"\b(\d[\d,]*(?:\.\d+)?)\s+units?\b",
+        answer,
+        flags=re.IGNORECASE
+    )
+
+    for value in quantity_matches:
+        number = float(value.replace(",", ""))
+
+        if number not in valid_quantities:
+            warnings.append(
+                f"Unverified quantity: {value} units"
+            )
+
+    cost_matches = re.findall(
+        r"\$\s*(\d[\d,]*(?:\.\d+)?)",
+        answer
+    )
+
+    for value in cost_matches:
+        number = round(float(value.replace(",", "")), 2)
+
+        if number not in valid_costs:
+            warnings.append(
+                f"Unverified financial amount: ${value}"
+            )
+
+    return list(dict.fromkeys(warnings))
 
 
 # ==================================================
@@ -251,8 +354,9 @@ def recover_missing_evidence(
 # ==================================================
 
 def ask_business_agent(question):
-
+    """Run read-only tools and recover required evidence before the final LLM answer."""
     url = "http://localhost:11434/api/chat"
+    model = "llama3.2:latest"
 
     messages = [
         {
@@ -261,24 +365,21 @@ def ask_business_agent(question):
                 "You are an intelligent retail business assistant. "
                 "For product-specific inventory or financial questions, "
                 "use the available business tools. "
-                "Never invent business data. "
+                "Use only supplied tool evidence for business figures. "
                 "Clearly distinguish recommended order quantities "
                 "from budget-funded quantities. "
+                "If a product is not found, say so without estimating figures. "
                 "All purchasing decisions require manager approval. "
                 "Never claim an order was executed."
             )
         },
-        {
-            "role": "user",
-            "content": question
-        }
+        {"role": "user", "content": question}
     ]
 
-    # Ask Llama to select the appropriate tool
     response = requests.post(
         url,
         json={
-            "model": "llama3.2:latest",
+            "model": model,
             "messages": messages,
             "tools": OLLAMA_TOOLS,
             "stream": False,
@@ -286,116 +387,82 @@ def ask_business_agent(question):
         },
         timeout=180
     )
-
     response.raise_for_status()
     assistant_message = response.json()["message"]
-
     tool_calls = assistant_message.get("tool_calls", [])
-
-    # If no tools were selected, return the model's answer
-    if not tool_calls:
-        return {
-            "answer": assistant_message.get("content", ""),
-            "tools_used": []
-        }
-
-    # Preserve the assistant's tool requests in history
-    messages.append(assistant_message)
-
     tools_used = []
 
-    for call in tool_calls:
+    if tool_calls:
+        # Tool messages must follow the assistant message that requested them.
+        messages.append(assistant_message)
 
-        function_data = call.get("function", {})
-        tool_name = function_data.get("name")
-        arguments = function_data.get("arguments", {})
+        for call in tool_calls:
+            function_data = call.get("function", {})
+            tool_name = function_data.get("name")
+            arguments = function_data.get("arguments", {})
 
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError:
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    arguments = {}
+
+            if not isinstance(arguments, dict):
                 arguments = {}
 
-        if not isinstance(arguments, dict):
-            arguments = {}
+            item_id = arguments.get("item_id")
 
-        item_id = arguments.get("item_id")
+            if tool_name not in BUSINESS_TOOLS:
+                tool_result = {"status": "ERROR", "message": "Unknown tool"}
+            elif not isinstance(item_id, str) or not item_id.strip():
+                tool_result = {"status": "ERROR", "message": "Valid item_id required"}
+            else:
+                tool_result = BUSINESS_TOOLS[tool_name](item_id.strip().upper())
+                tools_used.append(tool_name)
 
-        # Execute only registered, read-only tools
-        if tool_name not in BUSINESS_TOOLS:
-            tool_result = {
-                "status": "ERROR",
-                "message": "Unknown tool"
-            }
+            messages.append({
+                "role": "tool",
+                "tool_name": tool_name or "unknown",
+                "content": json.dumps(tool_result)
+            })
 
-        elif not isinstance(item_id, str) or not item_id.strip():
-            tool_result = {
-                "status": "ERROR",
-                "message": "Valid item_id is required"
-            }
-
-        else:
-            item_id = item_id.strip().upper()
-
-            tool_result = BUSINESS_TOOLS[tool_name](item_id)
-
-            tools_used.append(tool_name)
-
+    # Deterministic recovery happens BEFORE the answer is generated.
+    recovered = recover_missing_evidence(question, tools_used)
+    for tool_name, evidence in recovered.items():
         messages.append({
-            "role": "tool",
-            "tool_name": tool_name or "unknown",
-            "content": json.dumps(tool_result)
+            "role": "system",
+            "content": (
+                f"Additional verified data recovered by Python ({tool_name}): "
+                f"{json.dumps(evidence)}. Use this evidence in your answer."
+            )
         })
 
-    # Ask Llama to interpret the verified tool results
+    if not tool_calls and not recovered:
+        # General questions can be answered without business tools.
+        return {
+            "answer": assistant_message.get("content", ""),
+            "tools_used": [],
+            "recovered_tools": []
+        }
+
     final_response = requests.post(
         url,
         json={
-            "model": "llama3.2:latest",
+            "model": model,
             "messages": messages,
             "stream": False,
             "options": {"temperature": 0}
         },
         timeout=180
     )
-
     final_response.raise_for_status()
-
-    
-
-    final_message = final_response.json()["message"]
-
-    
-# TEMPORARY TEST: Simulate a missing financial tool
-    recovered = recover_missing_evidence(
-    question,
-    tools_used
-)
-
-    answer = final_message.get("content", "")
-
-    if recovered:
-        answer += "\n\n### Additional Verified Evidence\n"
-
-        for tool_name, evidence in recovered.items():
-
-            answer += (
-                f"\n**{tool_name}:**\n"
-                f"```json\n"
-                f"{json.dumps(evidence, indent=2)}\n"
-                f"```\n"
-            )
+    answer = final_response.json()["message"].get("content", "")
 
     return {
         "answer": answer,
         "tools_used": tools_used,
         "recovered_tools": list(recovered.keys())
     }
-
-
-    
-
-
 
 
 st.title("Intelligent Retail Decision System")
@@ -415,6 +482,30 @@ st.success("Project data loaded successfully!")
 st.write("Inventory products:", len(inventory_df))
 st.write("Business decision records:", len(business_df))
 
+
+# Check whether local Ollama is available
+@st.cache_data(ttl=30, show_spinner=False)
+def ollama_is_available():
+    try:
+        response = requests.get(
+            "http://localhost:11434/api/tags",
+            timeout=2
+        )
+        response.raise_for_status()
+
+        models = response.json().get("models", [])
+
+        return any(
+            model.get("name") in [
+                "llama3.2:latest",
+                "llama3.2"
+            ]
+            for model in models
+        )
+
+    except (requests.exceptions.RequestException,
+            ValueError, TypeError):
+        return False
 
 st.sidebar.title("Navigation")
 
@@ -874,12 +965,118 @@ elif page == "Agentic AI Assistant":
 
                 try:
                     result = ask_business_agent(user_question)
+                    verified_report = build_verified_report(user_question)
+
+                    numerical_warnings = check_ai_numbers(
+                        result["answer"],
+                        verified_report
+                    )
+
 
                     st.subheader("AI Response")
                     st.markdown(
                         result["answer"] or
                         "The model returned no text response."
                     )
+
+                    # Display numerical validation results
+                    if numerical_warnings:
+
+                        st.warning(
+                            "Potential numerical inconsistencies detected."
+                        )
+
+                        for warning in numerical_warnings:
+                            st.write(f"⚠️ {warning}")
+
+                        st.info(
+                            "Refer to the Verified Business Report "
+                            "for authoritative numerical values."
+                        )
+
+                    else:
+                        st.caption(
+                            "No inconsistencies found by the basic "
+                            "numerical checker. This does not "
+                            "guarantee the AI answer is correct."
+                        )
+
+
+                    # Display independently verified values
+                    if verified_report is not None:
+
+                        st.divider()
+                        st.subheader("Verified Business Report")
+
+                        if verified_report["status"] == "NOT_FOUND":
+                            st.warning(
+                                "Product not found in the available dataset."
+                            )
+
+                        else:
+                            st.success(
+                                "Values retrieved from saved business records."
+                            )
+
+                            col1, col2, col3 = st.columns(3)
+
+                            col1.metric(
+                                "Recommended Order",
+                                f"{verified_report['recommended_order_qty']:,} units"
+                            )
+
+                            col2.metric(
+                                "Estimated Cost",
+                                f"${verified_report['estimated_order_cost']:,.2f}"
+                            )
+
+                            col3.metric(
+                                "Funded Quantity",
+                                f"{verified_report['funded_qty']:,} units"
+                            )
+
+                            col4, col5, col6 = st.columns(3)
+
+                            col4.metric(
+                                "Allocated Cost",
+                                f"${verified_report['allocated_cost']:,.2f}"
+                            )
+
+                            col5.metric(
+                                "Inventory Position",
+                                f"{verified_report['inventory_position']:,} units"
+                            )
+
+                            col6.metric(
+                                "Reorder Point",
+                                f"{verified_report['reorder_point']:,.1f} units"
+                            )
+
+                            st.write(
+                                "**Shortage Severity:**",
+                                verified_report["shortage_severity"]
+                            )
+
+                            st.write(
+                                "**Funding Status:**",
+                                verified_report["funding_status"]
+                            )
+
+                            st.write(
+                                "**Approval Status:**",
+                                verified_report["approval_status"]
+                            )
+
+                            st.write(
+                                "**Decision Status:**",
+                                verified_report["decision_status"]
+                            )
+
+                            st.caption(
+                                "Figures independently retrieved by Python. "
+                                "Strategy B allocations are used."
+                            )
+
 
                     st.write("**Tools Executed:**")
 
